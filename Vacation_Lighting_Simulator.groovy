@@ -12,6 +12,21 @@
  *
  *  ---------------------------------------------------------------------------------
  *  Version history
+ *  1.2.0  2027-01-01  Fixes
+ *                     - "Stop simulation now" stays stopped for the rest of that
+ *                       session; tapping Done used to start it again
+ *                     - The daily plan no longer adds a second copy of a session that
+ *                       is already planned
+ *                     - Alerts and welcome lights follow the date range
+ *                     - One failing welcome light no longer stops the rest of the
+ *                       arrival handling
+ *                     - Tapping Done no longer cancels waiting text retries or the
+ *                       staggered lights-out
+ *                     Adds
+ *                     - Waits 5 minutes (adjustable) before going active, so a
+ *                       short presence or mode blip is ignored
+ *                     - Twilio API Key support, settings checks, masked phone
+ *                       numbers in logs, and Twilio's own reason for a failed text
  *  1.1.0  2026-12-27  Fixes
  *                     - A missed lights-out (hub off or restarting) no longer blocks
  *                       every later session; sessions also recover after a restart
@@ -45,8 +60,8 @@
 
 import groovy.transform.Field
 
-@Field static final String APP_VERSION = "1.1.0"
-@Field static final String APP_DATE    = "2026-12-27"
+@Field static final String APP_VERSION = "1.2.0"
+@Field static final String APP_DATE    = "2027-01-01"
 @Field static final long   DAY_MS      = 86400000L
 @Field static final List   SMS_RETRY   = [60, 300]     // seconds before each retry of a failed text
 
@@ -90,7 +105,7 @@ def mainPage() {
         section("<b>Controls</b>") {
             paragraph "<small>Start now runs the simulation immediately until the next lights-out time, " +
                       "regardless of activation conditions. Stop now ends the current session " +
-                      "(condition-based sessions resume at the next window).</small>"
+                      "and keeps it off until the next window.</small>"
             input "btnStartNow",   "button", title: "Start simulation now"
             input "btnStopNow",    "button", title: "Stop simulation now"
             input "btnTestNotify", "button", title: "Send test notification"
@@ -114,6 +129,8 @@ def activationPage() {
                   title: "Run when this switch is on (e.g. a virtual \"Vacation\" switch)", required: false
             input "conditionLogic", "enum", title: "If more than one condition is set, require",
                   options: ["any": "Any condition", "all": "All conditions"], defaultValue: "any"
+            input "awayDelay", "number", title: "Wait this many minutes before going active after presence or mode changes (0 = right away)",
+                  description: "Ignores short blips. Arrivals and the Vacation switch always act right away.", defaultValue: 5, range: "0..120"
         }
         section("<b>Optional date range</b>") {
             input "useDateRange", "bool", title: "Only run between specific dates", defaultValue: false,
@@ -197,10 +214,13 @@ def notifyPage() {
         section("<b>Twilio SMS</b>") {
             input "useTwilio", "bool", title: "Send SMS through Twilio", defaultValue: false, submitOnChange: true
             if (useTwilio) {
-                input "twilioSid",   "text",     title: "Account SID", required: true
-                input "twilioToken", "password", title: "Auth Token",  required: true
-                input "twilioFrom",  "text",     title: "From number (E.164, e.g. +16175551234)", required: true
-                input "twilioTo",    "text",     title: "To number(s), comma-separated (E.164)",  required: true
+                input "twilioSid",   "text",     title: "Account SID (starts with AC)", required: true, submitOnChange: true
+                input "twilioKeySid", "text",    title: "API Key SID (starts with SK). Recommended; leave blank to use the Auth Token",
+                      required: false, submitOnChange: true
+                input "twilioToken", "password", title: "API Key Secret (or Auth Token if there's no API Key)", required: true, submitOnChange: true
+                input "twilioFrom",  "text",     title: "From number (E.164, e.g. +16175551234)", required: true, submitOnChange: true
+                input "twilioTo",    "text",     title: "To number(s), comma-separated (E.164)",  required: true, submitOnChange: true
+                twilioProblems().each { paragraph "<span style='color:#e0483a'><b>Check:</b> ${it}</span>" }
             }
         }
         section("<b>What to send</b>") {
@@ -237,7 +257,8 @@ def installed() {
 def updated() {
     log.info "${app.label ?: 'Vacation Lighting Simulator'} updated (v${APP_VERSION})"
     unsubscribe()
-    unschedule()
+    // Only the timers set up again below. Text retries and staggered turn-offs must survive tapping Done.
+    ["cycleLights", "windowStartHandler", "windowEndHandler", "dailyPlan", "recover", "activateIfStillAway", "logsOff"].each { unschedule(it) }
     // Rebuild windows from the new settings, but keep any manual session that's running
     state.windows = (state.windows ?: []).findAll { it.type == "manual" && (it.end as Long) > now() }
     initialize()
@@ -259,7 +280,8 @@ def initialize() {
     // Plan each day's windows shortly after midnight
     schedule("0 5 0 * * ?", "dailyPlan")
 
-    state.wasActive = conditionsMet()
+    state.remove("activatePending")
+    state.wasActive = activeNow()
     buildAndSchedule(true)
     resumeIfNeeded()
     if (logEnable) runIn(1800, "logsOff")
@@ -272,8 +294,9 @@ def hubRestarted(evt) {
 
 def recover() {
     closeStaleSession()
-    state.wasActive = conditionsMet()
+    state.remove("activatePending")
     buildAndSchedule(false)
+    state.wasActive = activeNow()
     resumeIfNeeded()
 }
 
@@ -299,6 +322,12 @@ def dailyPlan() {
     logDebug "Daily planning"
     closeStaleSession()
     buildAndSchedule(false)
+    // The date range can start or end without any device changing. Logged only: nobody wants a text at midnight.
+    boolean active = activeNow()
+    if (useDateRange && active != (state.wasActive ?: false) && !activationPending()) {
+        state.wasActive = active
+        log.info "Vacation lighting ${active ? 'ACTIVE (date range started)' : 'OFF (date range ended)'}"
+    }
 }
 
 /**
@@ -353,7 +382,7 @@ private List buildWindows(int dayOffset) {
     start = jitter(start, safeInt(startRandom, 15))
     end   = jitter(end,   safeInt(endRandom, 20))
     if (end.time > start.time + 60000L) {
-        list << [key: "evening-${dayStr}", type: "evening", day: dayStr, start: start.time, end: end.time]
+        list << [key: "evening-${dayStr}".toString(), type: "evening", day: dayStr, start: start.time, end: end.time]
     }
 
     // ---- Morning ----
@@ -362,7 +391,7 @@ private List buildWindows(int dayOffset) {
         Date ms = jitter(timeOnDay(morningStart, dayOffset), mr)
         Date me = jitter(timeOnDay(morningEnd, dayOffset), mr)
         if (me.time > ms.time + 60000L) {
-            list << [key: "morning-${dayStr}", type: "morning", day: dayStr, start: ms.time, end: me.time]
+            list << [key: "morning-${dayStr}".toString(), type: "morning", day: dayStr, start: ms.time, end: me.time]
         }
     }
     return list
@@ -466,7 +495,7 @@ private void manualStart() {
     long nowMs = now()
     Date end = timeOnDay(endTime, 0)
     if (end.time <= nowMs) end = new Date(end.time + DAY_MS)
-    String key = "manual-${nowMs}"
+    String key = "manual-${nowMs}".toString()
     Map w = [key: key, type: "manual", force: true, day: new Date(nowMs).format("yyyy-MM-dd", location.timeZone),
              start: nowMs, end: end.time]
     List wins = state.windows ?: []
@@ -557,7 +586,7 @@ def doAction(data) {
 def conditionHandler(evt) {
     logDebug "Event: ${evt.displayName ?: evt.name} ${evt.name} = ${evt.value}"
     boolean was = state.wasActive ?: false
-    boolean active = conditionsMet()
+    boolean active = activeNow()
     if (appEnabled == false) {
         state.wasActive = active
         return
@@ -566,23 +595,38 @@ def conditionHandler(evt) {
     // Welcome lights: someone arrives after dark while vacation lighting was active
     if (evt.name == "presence" && evt.value == "present" && was && welcomeLights && isDark()) {
         List welcomeIds = welcomeLights.collect { it.id.toString() }
-        welcomeLights.each { it.on() }
+        welcomeLights.each { d ->
+            try { d.on() } catch (e) { log.warn "${d.displayName} could not be turned on: ${e.message}" }
+        }
         // They're in real use now, so ending the session must not turn them off
         state.trackedOn = (state.trackedOn ?: []).collect { it.toString() }.findAll { !(it in welcomeIds) }
         log.info "Welcome lights on for ${evt.displayName}"
         if (notifyArrival) sendAlert("${evt.displayName} arrived; welcome lights on.")
     }
 
+    if (!active && state.activatePending) {      // came back during the wait
+        unschedule("activateIfStillAway")
+        state.remove("activatePending")
+        logDebug "Conditions ended during the wait; not going active"
+    }
     if (active == was) return
-    state.wasActive = active
     String reason = describeEvent(evt)
 
     if (active) {
-        log.info "Vacation lighting ACTIVE (${reason})"
-        if (notifyOnActivate != false) sendAlert(fillMsg(msgActivate ?: "Vacation lighting is ACTIVE (%reason%).", reason, null))
-        Map cur = currentWindow()
-        if (cur && shouldRun(cur) && !state.activeWindow) beginWindow(cur.key)
+        int delay = safeInt(awayDelay, 5)
+        if (delay > 0 && evt.name != "switch") {
+            if (!activationPending()) {
+                state.activatePending = [at: now(), reason: reason]
+                runIn(delay * 60, "activateIfStillAway")
+                logDebug "Going active in ${delay} min if nothing changes (${reason})"
+            }
+            return
+        }
+        unschedule("activateIfStillAway")
+        state.remove("activatePending")
+        goActive(reason)
     } else {
+        state.wasActive = false
         log.info "Vacation lighting OFF (${reason})"
         if (notifyOnDeactivate != false) sendAlert(fillMsg(msgDeactivate ?: "Vacation lighting is OFF (%reason%).", reason, null))
         Map cur = state.activeWindow ? findWindow(state.activeWindow) : null
@@ -592,6 +636,35 @@ def conditionHandler(evt) {
             if (offOnDeactivate == false) state.trackedOn = []
         }
     }
+}
+
+def activateIfStillAway() {
+    String reason = state.activatePending?.reason ?: "conditions met"
+    state.remove("activatePending")
+    if (appEnabled == false || state.wasActive || !activeNow()) return
+    goActive(reason)
+}
+
+private void goActive(String reason) {
+    state.wasActive = true
+    log.info "Vacation lighting ACTIVE (${reason})"
+    if (notifyOnActivate != false) sendAlert(fillMsg(msgActivate ?: "Vacation lighting is ACTIVE (%reason%).", reason, null))
+    Map cur = currentWindow()
+    if (cur && shouldRun(cur) && !state.activeWindow) beginWindow(cur.key)
+}
+
+// Waiting to go active. Ignored once it's overdue, so a timer lost in a restart can't block sessions.
+private boolean activationPending() {
+    if (!state.activatePending) return false
+    return now() - (state.activatePending.at as Long) < (safeInt(awayDelay, 5) + 2) * 60000L
+}
+
+// Conditions met, and today (or the session running now) is inside the date range
+private boolean activeNow() {
+    if (!conditionsMet()) return false
+    if (inDateRange(new Date(now()).format("yyyy-MM-dd", location.timeZone))) return true
+    Map cur = currentWindow()
+    return cur != null && !cur.force && inDateRange(cur.day as String)
 }
 
 private boolean conditionsMet() {
@@ -606,6 +679,8 @@ private boolean conditionsMet() {
 private boolean shouldRun(Map w) {
     if (appEnabled == false) return false
     if (w?.force) return true
+    if (w?.key in (state.stoppedKeys ?: [])) return false      // stopped by hand
+    if (activationPending()) return false
     return conditionsMet() && inDateRange(w?.day as String)
 }
 
@@ -640,7 +715,12 @@ def appButtonHandler(String btn) {
             manualStart()
             break
         case "btnStopNow":
-            if (state.activeWindow) stopSession(true, false, 0)
+            if (state.activeWindow) {
+                // Remember every window that's open now, so Done or a restart doesn't start it again
+                List open = (state.windows ?: []).findAll { !it.force && (it.start as Long) <= now() && now() < (it.end as Long) }*.key
+                state.stoppedKeys = ((state.stoppedKeys ?: []) + open + [state.activeWindow]).unique().takeRight(6)
+                stopSession(true, false, 0)
+            }
             break
         case "btnTestNotify":
             sendAlert("Test notification from ${app.label ?: 'Vacation Lighting Simulator'} v${APP_VERSION}", true)
@@ -674,19 +754,38 @@ private void sendAlert(String msg, boolean bypassCap = false) {
 }
 
 private void sendTwilio(String msg) {
-    if (!twilioSid || !twilioToken || !twilioFrom || !twilioTo) {
-        log.warn "Twilio is enabled but not fully configured"
+    List problems = twilioProblems()
+    if (problems) {
+        log.warn "Text not sent: ${problems.join('; ')}"
         return
     }
     smsRecipients().each { String to -> postSms([to: to, msg: msg, tries: 0]) }
 }
 
-private List smsRecipients() { (twilioTo ?: "").split(",").collect { it.trim() }.findAll { it } }
+private List smsRecipients() { (twilioTo ?: "").split(",").collect { it.replaceAll(/[\s().-]/, "") }.findAll { it }.unique() }
+
+private List twilioProblems() {
+    List p = []
+    if (!twilioSid?.trim()?.startsWith("AC")) p << "Account SID should start with AC"
+    if (twilioKeySid?.trim() && !twilioKeySid.trim().startsWith("SK")) p << "API Key SID should start with SK"
+    if (!twilioToken?.trim()) p << "API Key Secret or Auth Token is missing"
+    if (!(twilioFrom?.trim() ==~ /\+[1-9]\d{6,14}/)) p << "From number should look like +16175551234"
+    if (!smsRecipients()) p << "add at least one number to text"
+    smsRecipients().findAll { !(it ==~ /\+[1-9]\d{6,14}/) }.each { p << "the number ${mask(it)} should look like +16175551234".toString() }
+    return p
+}
+
+private String mask(to) {
+    String s = to?.toString() ?: ""
+    return "***" + (s.length() > 4 ? s[-4..-1] : "")
+}
+private String maskNumbers(String s) { return (s ?: "").replaceAll(/(?:\+|%2B)\d{3,11}(\d{4})/, '***$1') }
 
 // job: to, msg, tries (retries used so far)
 private void postSms(Map job) {
     String sid = twilioSid.trim()
-    String auth = "${sid}:${twilioToken.trim()}".bytes.encodeBase64().toString()
+    String user = twilioKeySid?.trim() ?: sid          // API Key if there is one, else the Account SID
+    String auth = "${user}:${twilioToken.trim()}".bytes.encodeBase64().toString()
     Map params = [
         uri:                "https://api.twilio.com",
         path:               "/2010-04-01/Accounts/${sid}/Messages.json",
@@ -699,31 +798,37 @@ private void postSms(Map job) {
     try {
         asynchttpPost("twilioCallback", params, job)
     } catch (e) {
-        log.error "Twilio request to ${job.to} failed: ${e.message}"
+        log.error "Twilio request to ${mask(job.to)} failed: ${e.message}"
     }
 }
 
 def retrySms(Map job) {
-    if (!useTwilio || !twilioSid || !twilioToken || !twilioFrom || !(job.to in smsRecipients())) return   // settings changed meanwhile
+    if (!useTwilio || twilioProblems() || !(job.to in smsRecipients())) return   // settings changed meanwhile
     postSms(job)
 }
 
 def twilioCallback(resp, data) {
     int code = (resp.status ?: 0) as int
     if (code in [200, 201]) {
-        logDebug "SMS sent to ${data?.to}"
+        logDebug "SMS to ${mask(data?.to)} accepted by Twilio"
         return
     }
-    String err = resp.hasError() ? resp.getErrorMessage() : ""
+    String err = ""
+    try {
+        Map body = parseJson(resp.getErrorData().toString()) as Map
+        if (body?.message) err = "${body.message} (Twilio error ${body.code})"
+    } catch (ignored) { }
+    if (!err) try { err = resp.getErrorMessage() ?: "" } catch (ignored) { }
+    err = maskNumbers(err)
     int tries = (data?.tries ?: 0) as int
     // 408 is also what a hub without internet gets. A rare duplicate text beats a missed alert.
     if ((code == 0 || code == 408 || code == 429 || code >= 500) && data?.msg && tries < SMS_RETRY.size()) {
         int wait = SMS_RETRY[tries] as int
-        log.warn "Twilio SMS to ${data.to} failed: HTTP ${code} ${err}. Retrying in ${wait} seconds"
+        log.warn "Twilio SMS to ${mask(data.to)} failed: HTTP ${code} ${err}. Retrying in ${wait} seconds"
         runIn(wait, "retrySms", [overwrite: false, data: [to: data.to, msg: data.msg, tries: tries + 1]])
         return
     }
-    log.warn "Twilio SMS to ${data?.to} failed: HTTP ${code} ${err}"
+    log.warn "Twilio SMS to ${mask(data?.to)} failed: HTTP ${code} ${err}"
 }
 
 private String fillMsg(String template, String reason, Long endMs) {

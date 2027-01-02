@@ -1,0 +1,22 @@
+{
+  "packageName": "Vacation Lighting Simulator",
+  "author": "RDR",
+  "version": "1.2.0",
+  "minimumHEVersion": "2.3.0",
+  "dateReleased": "2027-01-01",
+  "documentationLink": "https://github.com/rdrivas43/Hubitat-Vacation-Lighting-Simulator#readme",
+  "communityLink": "https://github.com/rdrivas43/Hubitat-Vacation-Lighting-Simulator/issues",
+  "releaseNotes": "1.2.0 - Stop now stays stopped; alerts follow the date range; waits before going active; Twilio API Key support; masked phone numbers.",
+  "apps": [
+    {
+      "id": "2324fdd1-d6ce-4621-8317-500ee96faed7",
+      "name": "Vacation Lighting Simulator",
+      "namespace": "rdrcode",
+      "location": "https://raw.githubusercontent.com/rdrivas43/Hubitat-Vacation-Lighting-Simulator/main/Vacation_Lighting_Simulator.groovy",
+      "required": true,
+      "oauth": false,
+      "primary": true
+    }
+  ],
+  "drivers": []
+}
